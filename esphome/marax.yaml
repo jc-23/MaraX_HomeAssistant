@@ -16,6 +16,9 @@ logger:
   baud_rate: 0
 
 api:
+  # Keep the shot timer running when Home Assistant is offline for longer
+  # than ESPHome's default 15 minutes instead of rebooting.
+  reboot_timeout: 0s
   encryption:
     key: !secret marax__encryption_key
 
@@ -144,13 +147,19 @@ display:
         pixel_text(0, 18, "WiFi", 1);
         pixel_text(45, 18, network::is_connected() ? "OK" : "WAIT", 1);
         pixel_text(0, 32, "API", 1);
-        pixel_text(45, 32, network::is_connected() ? "OK" : "WAIT", 1);
+        pixel_text(45, 32,
+                   api::global_api_server != nullptr &&
+                           api::global_api_server->is_connected()
+                       ? "OK"
+                       : "WAIT",
+                   1);
         pixel_text(0, 46, "Data OFF", 1);
         return;
       }
 
       const int seconds = id(marax_component).shot_seconds();
-      const uint32_t total_minutes = millis() / 60000UL;
+      const uint64_t total_minutes =
+          id(marax_component).uptime_ms() / 60000ULL;
       char uptime[12];
       snprintf(uptime, sizeof(uptime), "%u:%02u",
                static_cast<unsigned int>(total_minutes / 60),

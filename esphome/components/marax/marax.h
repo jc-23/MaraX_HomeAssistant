@@ -11,6 +11,7 @@
 #include "esphome/core/log.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -107,30 +108,40 @@ class MaraXComponent : public Component, public uart::UARTDevice {
   void set_shot_count_sensor(sensor::Sensor *s) { shot_count_sensor_ = s; }
 
   void setup() override {
-    last_rx_ms_ = millis();
+    const uint32_t now = millis();
+    last_rx_ms_ = now;
+    last_valid_frame_ms_ = now;
+    last_uptime_ms_ = now;
     shot_count_sensor_->publish_state(0);
     pump_sensor_->publish_state(false);
   }
 
   void loop() override {
+    const uint32_t now = millis();
+    update_uptime_(now);
     read_uart_();
     update_shot_timer_();
 
-    const uint32_t now = millis();
-    if (now - last_rx_ms_ > 1000) {
-      data_available_ = false;
+    if (now - last_rx_ms_ > SERIAL_IDLE_TIMEOUT_MS) {
       frame_.clear();
       frame_overflow_ = false;
     }
+    // The machine is considered unavailable when it stops sending or when
+    // only corrupted frames arrive.
+    if (data_available_ &&
+        (now - last_rx_ms_ > SERIAL_IDLE_TIMEOUT_MS ||
+         now - last_valid_frame_ms_ > VALID_FRAME_TIMEOUT_MS))
+      mark_data_unavailable_();
   }
 
   void set_reed_state(bool state) {
     reed_state_ = state;
     if (state) {
       pump_off_since_ms_ = 0;
-      set_pump_state_(true);
+      set_pump_state_(true, millis());
     } else if (pump_state_ && pump_off_since_ms_ == 0) {
-      pump_off_since_ms_ = millis();
+      // Never use 0 as a timestamp: it marks "no pump-off pending".
+      pump_off_since_ms_ = std::max<uint32_t>(1, millis());
     }
   }
 
@@ -141,8 +152,27 @@ class MaraXComponent : public Component, public uart::UARTDevice {
   int hx_temperature() const { return hx_temperature_; }
   int shot_seconds() const { return shot_seconds_; }
   char mode() const { return mode_; }
+  // 64-bit uptime that does not wrap after 49.7 days like millis().
+  uint64_t uptime_ms() const {
+    return (static_cast<uint64_t>(uptime_wraps_) << 32) | last_uptime_ms_;
+  }
 
  protected:
+  static constexpr uint32_t SERIAL_IDLE_TIMEOUT_MS = 1000;
+  static constexpr uint32_t VALID_FRAME_TIMEOUT_MS = 3000;
+  static constexpr uint32_t PUMP_OFF_DEBOUNCE_MS = 700;
+  static constexpr uint32_t SHOT_HOLD_MS = 4000;
+  static constexpr uint32_t SHOT_COUNT_MIN_MS = 20000;
+  static constexpr int SHOT_MAX_SECONDS = 99;
+  static constexpr int MAX_TEMPERATURE = 200;
+  static constexpr size_t MAX_FIRMWARE_LENGTH = 8;
+
+  void update_uptime_(uint32_t now) {
+    if (now < last_uptime_ms_)
+      ++uptime_wraps_;
+    last_uptime_ms_ = now;
+  }
+
   void read_uart_() {
     while (available()) {
       uint8_t byte;
@@ -172,37 +202,95 @@ class MaraXComponent : public Component, public uart::UARTDevice {
     }
   }
 
+  // Parses a field consisting only of decimal digits. Rejects empty fields,
+  // signs, spaces and values above max_value.
+  static bool parse_number_(const std::string &field, int max_value,
+                            int *result) {
+    if (field.empty() || field.size() > 5)
+      return false;
+    int value = 0;
+    for (const char c : field) {
+      if (c < '0' || c > '9')
+        return false;
+      value = value * 10 + (c - '0');
+    }
+    if (value > max_value)
+      return false;
+    *result = value;
+    return true;
+  }
+
+  static bool valid_firmware_(const std::string &firmware) {
+    if (firmware.empty() || firmware.size() > MAX_FIRMWARE_LENGTH)
+      return false;
+    for (const char c : firmware) {
+      const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                      (c >= 'a' && c <= 'z') || c == '.';
+      if (!ok)
+        return false;
+    }
+    return true;
+  }
+
   void parse_frame_(const std::string &frame) {
     std::string fields[7];
     size_t start = 0;
     int count = 0;
-    while (start <= frame.size() && count < 7) {
+    while (true) {
+      if (count == 7) {
+        // More than seven fields: corrupted frame.
+        ESP_LOGW(TAG, "Invalid MaraX frame (too many fields): %s",
+                 frame.c_str());
+        return;
+      }
       const size_t comma = frame.find(',', start);
       fields[count++] = frame.substr(start, comma - start);
       if (comma == std::string::npos)
         break;
       start = comma + 1;
     }
-    if (count < 6 || count > 7 || fields[0].size() < 2) {
-      ESP_LOGW(TAG, "Invalid MaraX V1 frame: %s", frame.c_str());
+
+    // Serial bit errors and frames joined mid-line must not reach Home
+    // Assistant as plausible-looking values, so every field is checked.
+    int steam = 0, target = 0, hx = 0, boost = 0, heating = 0, pump = 0;
+    const bool valid =
+        count >= 6 && fields[0].size() >= 2 &&
+        (fields[0][0] == 'C' || fields[0][0] == 'V') &&
+        valid_firmware_(fields[0].substr(1)) &&
+        parse_number_(fields[1], MAX_TEMPERATURE, &steam) &&
+        parse_number_(fields[2], MAX_TEMPERATURE, &target) &&
+        parse_number_(fields[3], MAX_TEMPERATURE, &hx) &&
+        parse_number_(fields[4], 9999, &boost) &&
+        parse_number_(fields[5], 1, &heating) &&
+        (count == 6 || parse_number_(fields[6], 1, &pump));
+    if (!valid) {
+      ESP_LOGW(TAG, "Invalid MaraX frame: %s", frame.c_str());
       return;
     }
 
     mode_ = fields[0][0];
     firmware_ = fields[0].substr(1);
-    steam_temperature_ = std::atoi(fields[1].c_str());
-    target_steam_temperature_ = std::atoi(fields[2].c_str());
-    hx_temperature_ = std::atoi(fields[3].c_str());
-    boost_countdown_ = std::atoi(fields[4].c_str());
+    steam_temperature_ = steam;
+    target_steam_temperature_ = target;
+    hx_temperature_ = hx;
+    boost_countdown_ = boost;
     const bool previous_heating = heating_;
-    heating_ = std::atoi(fields[5].c_str()) == 1;
+    heating_ = heating == 1;
     data_available_ = true;
 
     const uint32_t now = millis();
+    last_valid_frame_ms_ = now;
+
+    // Firmware and mode rarely change: publish only on change. The API sends
+    // the current state to Home Assistant again after a reconnect.
+    if (!firmware_sensor_->has_state() || firmware_sensor_->state != firmware_)
+      firmware_sensor_->publish_state(firmware_);
+    const std::string mode(1, mode_);
+    if (!mode_sensor_->has_state() || mode_sensor_->state != mode)
+      mode_sensor_->publish_state(mode);
+
     if (!has_published_data_ ||
         now - last_data_publish_ms_ >= SENSOR_PUBLISH_INTERVAL_MS) {
-      firmware_sensor_->publish_state(firmware_);
-      mode_sensor_->publish_state(std::string(1, mode_));
       steam_sensor_->publish_state(steam_temperature_);
       target_steam_sensor_->publish_state(target_steam_temperature_);
       hx_sensor_->publish_state(hx_temperature_);
@@ -217,40 +305,63 @@ class MaraXComponent : public Component, public uart::UARTDevice {
     }
   }
 
-  void set_pump_state_(bool state) {
+  void mark_data_unavailable_() {
+    ESP_LOGI(TAG, "No valid MaraX data; machine off or disconnected");
+    data_available_ = false;
+    has_published_data_ = false;
+    heating_ = false;
+    // Make stale readings show as unknown in Home Assistant instead of
+    // keeping the last temperature of a machine that is cooling down.
+    steam_sensor_->publish_state(NAN);
+    target_steam_sensor_->publish_state(NAN);
+    hx_sensor_->publish_state(NAN);
+    boost_sensor_->publish_state(NAN);
+    heating_sensor_->publish_state(false);
+  }
+
+  // at_ms is the moment the pump really changed state; for pump-off it is
+  // the start of the debounce window, not the end.
+  void set_pump_state_(bool state, uint32_t at_ms) {
     if (pump_state_ == state)
       return;
     pump_state_ = state;
     pump_sensor_->publish_state(state);
 
-    const uint32_t now = millis();
     if (state) {
       shot_running_ = true;
       shot_seconds_ = 0;
-      shot_started_ms_ = now;
+      shot_started_ms_ = at_ms;
       shot_stopped_ms_ = 0;
       ESP_LOGI(TAG, "Pump on");
     } else {
-      if (shot_running_ && shot_seconds_ >= 20) {
+      const uint32_t duration_ms = at_ms - shot_started_ms_;
+      shot_seconds_ = std::min<int>(SHOT_MAX_SECONDS, duration_ms / 1000);
+      if (shot_running_ && duration_ms >= SHOT_COUNT_MIN_MS) {
         ++shot_count_;
         shot_count_sensor_->publish_state(shot_count_);
       }
       shot_running_ = false;
-      shot_stopped_ms_ = now;
-      ESP_LOGI(TAG, "Pump off after %d seconds", shot_seconds_);
+      shot_stopped_ms_ = std::max<uint32_t>(1, millis());
+      ESP_LOGI(TAG, "Pump off after %u ms",
+               static_cast<unsigned int>(duration_ms));
     }
   }
 
   void update_shot_timer_() {
     const uint32_t now = millis();
     if (!reed_state_ && pump_state_ && pump_off_since_ms_ != 0 &&
-        now - pump_off_since_ms_ >= 700) {
+        now - pump_off_since_ms_ >= PUMP_OFF_DEBOUNCE_MS) {
+      const uint32_t off_ms = pump_off_since_ms_;
       pump_off_since_ms_ = 0;
-      set_pump_state_(false);
+      set_pump_state_(false, off_ms);
     }
-    if (shot_running_)
-      shot_seconds_ = std::min<int>(99, (now - shot_started_ms_) / 1000);
-    else if (shot_stopped_ms_ != 0 && now - shot_stopped_ms_ >= 4000) {
+    if (shot_running_) {
+      // While a pump-off is being debounced, freeze the timer at the moment
+      // the contact opened, so the debounce does not lengthen the shot.
+      const uint32_t end = pump_off_since_ms_ != 0 ? pump_off_since_ms_ : now;
+      shot_seconds_ =
+          std::min<int>(SHOT_MAX_SECONDS, (end - shot_started_ms_) / 1000);
+    } else if (shot_stopped_ms_ != 0 && now - shot_stopped_ms_ >= SHOT_HOLD_MS) {
       shot_stopped_ms_ = 0;
       shot_seconds_ = 0;
     }
@@ -283,7 +394,10 @@ class MaraXComponent : public Component, public uart::UARTDevice {
   int shot_seconds_{0};
   uint32_t shot_count_{0};
   uint32_t last_rx_ms_{0};
+  uint32_t last_valid_frame_ms_{0};
   uint32_t last_data_publish_ms_{0};
+  uint32_t last_uptime_ms_{0};
+  uint32_t uptime_wraps_{0};
   uint32_t pump_off_since_ms_{0};
   uint32_t shot_started_ms_{0};
   uint32_t shot_stopped_ms_{0};
