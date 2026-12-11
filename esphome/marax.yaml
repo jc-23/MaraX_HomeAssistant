@@ -192,10 +192,12 @@ display:
 
       if (id(marax_component).heating()) {
         pixel_text(50, 0, "Heat up", 1);
+        // Radius 3 around y = 3 spans rows 0-6, exactly the height of the
+        // 7-pixel text next to it.
         if ((millis() / 1000) % 2)
-          it.filled_circle(43, 5, 3);
+          it.filled_circle(43, 3, 3);
         else
-          it.circle(43, 5, 3);
+          it.circle(43, 3, 3);
       }
       bitmap(115, 0,
              id(marax_component).mode() == 'C' ? coffeeCup12 : steam12,
