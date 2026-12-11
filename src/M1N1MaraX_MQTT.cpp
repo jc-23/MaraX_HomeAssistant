@@ -93,8 +93,17 @@ bool reedOpenSensor = false;
 // Set to true to show fixed example values when no MaraX serial data arrives.
 #define SIMULATE_MARA_RX false
 
+// Plausibility limits for frame validation. SoftwareSerial on D5 picks up bit
+// errors, and corrupted frames must not reach Home Assistant as real values.
+const int MAX_TEMPERATURE = 200;
+const int MAX_BOOST_COUNTDOWN = 9999;
+const size_t MAX_FIRMWARE_LENGTH = 8;
+
 // Mark the MaraX as unavailable if no serial byte arrives for this long.
 const unsigned long SERIAL_TIMEOUT_MS = 1000;
+// Also mark it unavailable if bytes arrive but none forms a valid frame for
+// this long, e.g. because of wiring problems or serial bit errors.
+const unsigned long VALID_FRAME_TIMEOUT_MS = 3000;
 
 // ---------------------------------------------------------------------------
 // Timing configuration
@@ -192,7 +201,7 @@ SoftwareSerial MaraRxSerial(D5, D6, INVERSE_LOGIC); // Rx, Tx, Inverse_Logic
 // Runtime state shared by the display, parser, WiFi and MQTT code.
 char signalLevel[16] = "0";
 
-unsigned long lastShotSecondMillis = 0;
+unsigned long shotStartedMillis = 0;
 unsigned long shotTimerStoppedMillis = 0;
 int shotSeconds = 0;
 // HA interprets this cumulative value as total_increasing and handles a reset
@@ -207,6 +216,14 @@ bool shotCountPublishPending = true;
 unsigned long lastShotCountPublishAttemptMillis = 0;
 
 unsigned long lastSerialRxMillis = 0;
+unsigned long lastValidFrameMillis = 0;
+// True once "unknown" has been published for the current off period.
+bool maraUnavailablePublished = false;
+// Publish the next valid data at once instead of waiting for the interval.
+bool forceMqttDataPublish = true;
+// Last firmware/mode sent to MQTT; both are only published on change.
+char publishedFirmware[MAX_FIRMWARE_LENGTH + 1] = "";
+char publishedMode[2] = "";
 char buffer[BUFFER_SIZE];
 size_t bufferIndex = 0;
 bool serialFrameOverflow = false;
@@ -234,10 +251,12 @@ int stabilizeV1PumpState(int rawPumpState) {
   // Reed contacts can flicker briefly while the machine vibrates. Treat short
   // OFF readings as ON so the shot timer does not disappear mid-shot.
   if (shotTimerRunning) {
+    unsigned long now = millis();
     if (pumpOffSinceMillis == 0) {
-      pumpOffSinceMillis = millis();
+      // 0 means "no pump-off pending", so never store it as a timestamp.
+      pumpOffSinceMillis = now != 0 ? now : 1;
     }
-    if (millis() - pumpOffSinceMillis < V1_PUMP_OFF_DEBOUNCE_MS) {
+    if (now - pumpOffSinceMillis < V1_PUMP_OFF_DEBOUNCE_MS) {
       return 1;
     }
   }
@@ -250,7 +269,7 @@ int stabilizeV1PumpState(int rawPumpState) {
 struct MaraData {
   bool updated = false;
   char mode[2];
-  char firmware[5];
+  char firmware[MAX_FIRMWARE_LENGTH + 1];
   int hxTemp;
   int steamTemp;
   int targetSteamTemp;
@@ -334,11 +353,24 @@ void drawCoffeeCupFrame(int frame) {
   }
 }
 
+// millis() wraps after 49.7 days. Count the wraps so the uptime display keeps
+// going; loop() calls this often enough to see every wrap.
+uint64_t uptimeMillis() {
+  static unsigned long lastMillis = 0;
+  static uint32_t wraps = 0;
+  unsigned long now = millis();
+  if (now < lastMillis) {
+    ++wraps;
+  }
+  lastMillis = now;
+  return (static_cast<uint64_t>(wraps) << 32) | now;
+}
+
 void drawUptime() {
-  unsigned long totalMinutes = millis() / 60000UL;
-  char uptime[8];
-  unsigned long hours = totalMinutes / 60;
-  unsigned long minutes = totalMinutes % 60;
+  uint64_t totalMinutes = uptimeMillis() / 60000ULL;
+  char uptime[12];
+  unsigned long hours = static_cast<unsigned long>(totalMinutes / 60);
+  unsigned long minutes = static_cast<unsigned long>(totalMinutes % 60);
 
   snprintf(uptime, sizeof(uptime), "%lu:%02lu", hours, minutes);
   display.setTextSize(1);
@@ -419,6 +451,42 @@ void ensureOtaStarted() {
 // six fields are enough; the loop later overwrites pumpState from the reed
 // contact. Strict field counts keep malformed serial data from shifting values
 // into the wrong MQTT topic or display position.
+// Parse a field that consists only of decimal digits and is at most maxValue.
+bool parseNumber(const char *field, int maxValue, int &result) {
+  size_t length = strlen(field);
+  if (length == 0 || length > 5) {
+    return false;
+  }
+  int value = 0;
+  for (size_t i = 0; i < length; i++) {
+    if (field[i] < '0' || field[i] > '9') {
+      return false;
+    }
+    value = value * 10 + (field[i] - '0');
+  }
+  if (value > maxValue) {
+    return false;
+  }
+  result = value;
+  return true;
+}
+
+bool isValidFirmware(const char *firmware) {
+  size_t length = strlen(firmware);
+  if (length == 0 || length > MAX_FIRMWARE_LENGTH) {
+    return false;
+  }
+  for (size_t i = 0; i < length; i++) {
+    char c = firmware[i];
+    bool valid = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                 (c >= 'a' && c <= 'z') || c == '.';
+    if (!valid) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool parseMaraFrame(char *frame, MaraData &receivedData) {
   char *fields[7];
   int fieldCount = 0;
@@ -442,17 +510,40 @@ bool parseMaraFrame(char *frame, MaraData &receivedData) {
     return false;
   }
 
+  // Validate every field: bit errors and frames joined mid-line must not
+  // reach MQTT or the display as plausible-looking values.
+  // "C" = coffee mode, "V" = steam mode, "+" = steam mode on some V2 units.
+  const char mode = fields[0][0];
+  if (mode != 'C' && mode != 'V' && mode != '+') {
+    return false;
+  }
+  int steamTemp = 0;
+  int targetSteamTemp = 0;
+  int hxTemp = 0;
+  int boostCountdown = 0;
+  int heatState = 0;
+  int pumpState = 0;
+  if (!isValidFirmware(fields[0] + 1) ||
+      !parseNumber(fields[1], MAX_TEMPERATURE, steamTemp) ||
+      !parseNumber(fields[2], MAX_TEMPERATURE, targetSteamTemp) ||
+      !parseNumber(fields[3], MAX_TEMPERATURE, hxTemp) ||
+      !parseNumber(fields[4], MAX_BOOST_COUNTDOWN, boostCountdown) ||
+      !parseNumber(fields[5], 1, heatState) ||
+      (fieldCount == 7 && !parseNumber(fields[6], 1, pumpState))) {
+    return false;
+  }
+
   receivedData.updated = true;
-  receivedData.mode[0] = fields[0][0];
+  receivedData.mode[0] = mode;
   receivedData.mode[1] = '\0';
   strncpy(receivedData.firmware, fields[0] + 1, sizeof(receivedData.firmware) - 1);
   receivedData.firmware[sizeof(receivedData.firmware) - 1] = '\0';
-  receivedData.steamTemp = atoi(fields[1]);
-  receivedData.targetSteamTemp = atoi(fields[2]);
-  receivedData.hxTemp = atoi(fields[3]);
-  receivedData.boostCountdown = atoi(fields[4]);
-  receivedData.heatState = atoi(fields[5]);
-  receivedData.pumpState = fieldCount == 7 ? atoi(fields[6]) : 0;
+  receivedData.steamTemp = steamTemp;
+  receivedData.targetSteamTemp = targetSteamTemp;
+  receivedData.hxTemp = hxTemp;
+  receivedData.boostCountdown = boostCountdown;
+  receivedData.heatState = heatState;
+  receivedData.pumpState = pumpState;
 
   return true;
 }
@@ -518,6 +609,7 @@ MaraData getMaraData() {
       buffer[bufferIndex] = '\0';
       bufferIndex = 0;
       if (parseMaraFrame(buffer, receivedData)) {
+        lastValidFrameMillis = millis();
         return receivedData;
       }
       Serial.println("Invalid serial frame, discarding");
@@ -532,8 +624,14 @@ MaraData getMaraData() {
     if (SIMULATE_MARA_RX) {
       Serial.println("No Rx, using simulated Rx data");
       maraIsOff = false;
+      lastValidFrameMillis = millis();
       return getSimulatedMaraData();
     }
+    maraIsOff = true;
+  }
+
+  // Bytes keep arriving, but none of them forms a valid frame.
+  if (millis() - lastValidFrameMillis > VALID_FRAME_TIMEOUT_MS) {
     maraIsOff = true;
   }
   return receivedData;
@@ -723,6 +821,26 @@ void publishPumpState(int pumpState) {
   mqttClient.publish(MQTT_PUMP_STATE_TOPIC, pumpState == 1 ? "1" : "0", true);
 }
 
+// While the machine is off or sends no valid data, publish "None" so Home
+// Assistant shows the readings as unknown instead of the last temperature of
+// a machine that is cooling down.
+void ensureMaraUnavailablePublished() {
+  if (maraUnavailablePublished || !mqttClient.connected()) {
+    return;
+  }
+
+  bool published = true;
+  published &= mqttClient.publish(MQTT_STEAM_TEMP_TOPIC, "None", true);
+  published &= mqttClient.publish(MQTT_TARGET_STEAM_TEMP_TOPIC, "None", true);
+  published &= mqttClient.publish(MQTT_HX_TEMP_TOPIC, "None", true);
+  published &= mqttClient.publish(MQTT_BOOST_COUNTDOWN_TOPIC, "None", true);
+  published &= mqttClient.publish(MQTT_HEAT_STATE_TOPIC, "0", true);
+  if (published) {
+    maraUnavailablePublished = true;
+    Serial.println("MaraX data unavailable published");
+  }
+}
+
 void ensureShotCountPublished() {
   if (!shotCountPublishPending || !mqttClient.connected()) {
     return;
@@ -782,6 +900,12 @@ bool connectMQTT() {
     Serial.println("connected");
     mqttDiscoveryPublished = false;
     lastMqttDiscoveryAttemptMillis = 0;
+    // Resend everything after a reconnect; the broker may have lost retained
+    // messages in the meantime.
+    publishedFirmware[0] = '\0';
+    publishedMode[0] = '\0';
+    forceMqttDataPublish = true;
+    maraUnavailablePublished = false;
     mqttClient.publish(MQTT_AVAILABILITY_TOPIC, "online", true);
     ensureHomeAssistantDiscovery();
     return true;
@@ -797,8 +921,19 @@ void publishMQTT(MaraData data) {
     return;
   }
 
+  // Firmware and mode rarely change: publish them only on change, which also
+  // sends a mode change at once instead of after the interval.
+  if (strcmp(publishedFirmware, data.firmware) != 0 &&
+      mqttClient.publish(MQTT_FIRMWARE_TOPIC, data.firmware, true)) {
+    strcpy(publishedFirmware, data.firmware);
+  }
+  if (strcmp(publishedMode, data.mode) != 0 &&
+      mqttClient.publish(MQTT_MODE_TOPIC, data.mode, true)) {
+    strcpy(publishedMode, data.mode);
+  }
+
   unsigned long now = millis();
-  if (now - lastMsg > mqttUpdateInterval) { // Check MQTT timer interval
+  if (forceMqttDataPublish || now - lastMsg > mqttUpdateInterval) { // Check MQTT timer interval
     char steamTemp[12];
     char targetSteamTemp[12];
     char hxTemp[12];
@@ -814,8 +949,6 @@ void publishMQTT(MaraData data) {
 
     Serial.println("MQTT sending message now");
     bool published = true;
-    published &= mqttClient.publish(MQTT_FIRMWARE_TOPIC, data.firmware, true);
-    published &= mqttClient.publish(MQTT_MODE_TOPIC, data.mode, true);
     published &= mqttClient.publish(MQTT_STEAM_TEMP_TOPIC, steamTemp, true);
     published &= mqttClient.publish(MQTT_TARGET_STEAM_TEMP_TOPIC, targetSteamTemp, true);
     published &= mqttClient.publish(MQTT_HX_TEMP_TOPIC, hxTemp, true);
@@ -826,6 +959,7 @@ void publishMQTT(MaraData data) {
 
     if (published) {
       lastMsg = now;
+      forceMqttDataPublish = false;
       Serial.println("MQTT Data published");
     } else {
       Serial.println("MQTT publish failed");
@@ -901,33 +1035,44 @@ void updateView(int hxTemp, int steamTemp, int heatState, const char *mode) {
 
 // Maintain the shot timer state from the effective pump state.
 // V1 passes a debounced reed-contact value here, V2 passes the serial value.
+int shotSecondsFor(unsigned long durationMs) {
+  unsigned long seconds = durationMs / 1000;
+  return seconds > static_cast<unsigned long>(SHOT_TIMER_MAX_SECONDS)
+             ? SHOT_TIMER_MAX_SECONDS
+             : static_cast<int>(seconds);
+}
+
 void updateShotTimer(int pumpState) {
+  // Read the time after stabilizeV1PumpState() stored pumpOffSinceMillis, so
+  // that timestamp is never newer than `now`.
   unsigned long now = millis();
+  // On V1, the shot ends when the reed contact opened, not when the debounce
+  // confirmed it. pumpOffSinceMillis is only set while debouncing.
+  unsigned long shotEnd = pumpOffSinceMillis != 0 ? pumpOffSinceMillis : now;
 
   if (pumpState == 1) {
     if (!shotTimerRunning) {
       shotTimerRunning = true;
       pumpOffSinceMillis = 0;
       shotTimerStoppedMillis = 0;
-      lastShotSecondMillis = now;
+      shotStartedMillis = now;
+      shotEnd = now;
       shotSeconds = 0;
       coffeeCupFrame = COFFEE_CUP_FIRST_FRAME;
       Serial.println("Pump on");
       publishPumpState(1);
     }
 
-    if (now - lastShotSecondMillis >= 1000) {
-      lastShotSecondMillis = now;
-      if (shotSeconds < SHOT_TIMER_MAX_SECONDS) {
-        ++shotSeconds;
-      }
-    }
+    // While a pump-off is being debounced, the timer stands still.
+    shotSeconds = shotSecondsFor(shotEnd - shotStartedMillis);
     return;
   }
 
   if (shotTimerRunning) {
-    Serial.println("Pump off");
-    if (shotSeconds >= SHOT_COUNT_MIN_SECONDS) {
+    unsigned long durationMs = shotEnd - shotStartedMillis;
+    shotSeconds = shotSecondsFor(durationMs);
+    Serial.printf("Pump off after %lu ms\n", durationMs);
+    if (durationMs >= SHOT_COUNT_MIN_SECONDS * 1000UL) {
       ++qualifiedShotCount;
       shotCountPublishPending = true;
       lastShotCountPublishAttemptMillis = 0;
@@ -938,7 +1083,7 @@ void updateShotTimer(int pumpState) {
 
     shotTimerRunning = false;
     pumpOffSinceMillis = 0;
-    shotTimerStoppedMillis = now;
+    shotTimerStoppedMillis = now != 0 ? now : 1;
     publishPumpState(0);
   }
 
@@ -986,6 +1131,9 @@ void setup() {
     Serial.println("Failed to allocate MQTT discovery buffer");
   }
 
+  lastSerialRxMillis = millis();
+  lastValidFrameMillis = lastSerialRxMillis;
+
   Serial.println("Setup done");
   showSystemStatus("WAIT");
 
@@ -993,6 +1141,7 @@ void setup() {
 }
 
 void loop() {
+  uptimeMillis();
   ensureOtaStarted();
   if (otaStarted) {
     ArduinoOTA.handle();
@@ -1018,6 +1167,11 @@ void loop() {
   MaraData data = getMaraData();
   if (data.updated == true) {
     hasReceivedMaraData = true;
+    if (maraUnavailablePublished) {
+      // Back from "unknown": send real values at once.
+      maraUnavailablePublished = false;
+      forceMqttDataPublish = true;
+    }
 #ifdef MARA_V1
     // V1 has no serial pump state, so use the loop-sampled reed contact.
     data.pumpState = effectivePumpState;
@@ -1029,6 +1183,7 @@ void loop() {
 
   } else if (maraIsOff) {
     updateSystemStatus("OFF");
+    ensureMaraUnavailablePublished();
   } else if (!hasReceivedMaraData) {
     updateSystemStatus("WAIT");
   }

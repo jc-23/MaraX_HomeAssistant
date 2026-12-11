@@ -36,6 +36,17 @@ The following values are published to MQTT:
 9. WiFi signal level.
 10. Cumulative number of shots lasting at least `SHOT_COUNT_MIN_SECONDS`.
 
+Every serial frame is validated before it is used: the mode must be `C`,
+`V` or `+`, numeric fields may only contain digits, temperatures must not
+exceed 200 °C and the heat and pump states must be 0 or 1. Invalid frames,
+for example from serial bit errors, are discarded.
+
+Firmware and mode are published when they change; the other readings every
+`MQTT_UPDATE_INTERVAL` seconds. If no serial byte arrives for 1 s, or no valid
+frame for 3 s, the display shows `Data OFF` and the temperatures and boost
+countdown are published as `None`, which Home Assistant shows as unknown. The
+heating element is then reported as off.
+
 ## Home Assistant MQTT Discovery
 
 The firmware publishes retained MQTT Discovery configurations under the default
