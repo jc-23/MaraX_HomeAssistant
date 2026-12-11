@@ -117,11 +117,15 @@ class MaraXComponent : public Component, public uart::UARTDevice {
   }
 
   void loop() override {
-    const uint32_t now = millis();
-    update_uptime_(now);
+    update_uptime_(millis());
     read_uart_();
     update_shot_timer_();
 
+    // Read the time only after read_uart_(): it stores millis() in
+    // last_rx_ms_ and last_valid_frame_ms_. An earlier `now` would be older
+    // than those timestamps, and the unsigned subtraction below would wrap
+    // to ~4e9, i.e. a false timeout in the middle of a frame.
+    const uint32_t now = millis();
     if (now - last_rx_ms_ > SERIAL_IDLE_TIMEOUT_MS) {
       frame_.clear();
       frame_overflow_ = false;
@@ -354,6 +358,10 @@ class MaraXComponent : public Component, public uart::UARTDevice {
       const uint32_t off_ms = pump_off_since_ms_;
       pump_off_since_ms_ = 0;
       set_pump_state_(false, off_ms);
+      // set_pump_state_() just stored a fresh millis() in shot_stopped_ms_,
+      // which can be newer than `now`; the hold check below would wrap and
+      // clear the shot time at once. Start the hold on the next loop.
+      return;
     }
     if (shot_running_) {
       // While a pump-off is being debounced, freeze the timer at the moment
