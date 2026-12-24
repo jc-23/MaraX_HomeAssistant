@@ -130,6 +130,15 @@ The canonical bitmap data lives inside the ESPHome component. The small
 `src/bitmaps.h` forwarding header lets the PlatformIO firmware reuse the same
 asset without maintaining a duplicate.
 
+## Related projects
+
+- [home-assistant](https://github.com/jc-23/home-assistant): blueprints for DWD
+  weather warnings on AWTRIX displays
+- [ha-addons](https://github.com/jc-23/ha-addons): Home Assistant add-ons,
+  including a bridge for MAX! thermostats
+- [switchbot-fan-extra](https://github.com/jc-23/switchbot-fan-extra): extra
+  Bluetooth controls for the SwitchBot Circulator Fan
+
 ## Credits and license
 
 This project is based on
